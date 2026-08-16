@@ -63,3 +63,111 @@ def test_answer_endpoint_empty_question(monkeypatch):
     client = TestClient(app)
     response = client.post("/api/research/answer", json={"question": ""})
     assert response.status_code == 400
+
+
+
+def _fake_db_cursor(rows):
+    """Minimal cursor stub that records every execute() call so tests can
+    assert on how many queries were issued."""
+    from unittest.mock import MagicMock
+
+    cursor = MagicMock()
+    cursor.__enter__ = MagicMock(return_value=cursor)
+    cursor.__exit__ = MagicMock(return_value=False)
+    cursor.fetchall.return_value = rows
+    return cursor
+
+
+def _fake_db_conn(cursor):
+    from unittest.mock import MagicMock
+
+    conn = MagicMock()
+    conn.__enter__ = MagicMock(return_value=conn)
+    conn.__exit__ = MagicMock(return_value=False)
+    conn.cursor.return_value = cursor
+    return conn
+
+
+def test_get_chunks_for_request_zero_ids_issues_no_query():
+    from app.retrieval import get_chunks_for_request
+
+    with patch("app.retrieval.psycopg.connect") as mock_connect:
+        result = get_chunks_for_request([])
+
+    assert result == []
+    mock_connect.assert_not_called()
+
+
+def test_get_chunks_for_request_uses_single_query_for_many_ids():
+    from app.retrieval import get_chunks_for_request
+
+    chunk_ids = list(range(1, 21))  # 20 ids
+    rows = [(i, f"source_{i}.md", f"text {i}", {}) for i in chunk_ids]
+    cursor = _fake_db_cursor(rows)
+    conn = _fake_db_conn(cursor)
+
+    with patch("app.retrieval.psycopg.connect", return_value=conn):
+        result = get_chunks_for_request(chunk_ids)
+
+    # The core regression check: exactly one query for 20 ids, not 20.
+    assert cursor.execute.call_count == 1
+    query, params = cursor.execute.call_args[0]
+    assert "ANY(" in query
+    assert params == (chunk_ids,)
+    assert len(result) == 20
+
+
+def test_get_chunks_for_request_single_id_still_one_query():
+    from app.retrieval import get_chunks_for_request
+
+    rows = [(5, "doc.md", "text", {})]
+    cursor = _fake_db_cursor(rows)
+    conn = _fake_db_conn(cursor)
+
+    with patch("app.retrieval.psycopg.connect", return_value=conn):
+        result = get_chunks_for_request([5])
+
+    assert cursor.execute.call_count == 1
+    assert result == [{"id": 5, "source": "doc.md", "chunk_text": "text", "metadata": {}}]
+
+
+def test_get_chunks_for_request_preserves_input_order():
+    from app.retrieval import get_chunks_for_request
+
+    # DB returns rows in a different order than requested.
+    rows = [(3, "c.md", "text c", {}), (1, "a.md", "text a", {}), (2, "b.md", "text b", {})]
+    cursor = _fake_db_cursor(rows)
+    conn = _fake_db_conn(cursor)
+
+    with patch("app.retrieval.psycopg.connect", return_value=conn):
+        result = get_chunks_for_request([1, 2, 3])
+
+    assert [c["id"] for c in result] == [1, 2, 3]
+
+
+def test_get_chunks_for_request_skips_missing_ids():
+    from app.retrieval import get_chunks_for_request
+
+    rows = [(1, "a.md", "text a", {})]  # id 999 doesn't exist
+    cursor = _fake_db_cursor(rows)
+    conn = _fake_db_conn(cursor)
+
+    with patch("app.retrieval.psycopg.connect", return_value=conn):
+        result = get_chunks_for_request([1, 999])
+
+    assert cursor.execute.call_count == 1
+    assert [c["id"] for c in result] == [1]
+
+
+def test_get_chunks_for_request_handles_duplicate_ids():
+    from app.retrieval import get_chunks_for_request
+
+    rows = [(1, "a.md", "text a", {})]
+    cursor = _fake_db_cursor(rows)
+    conn = _fake_db_conn(cursor)
+
+    with patch("app.retrieval.psycopg.connect", return_value=conn):
+        result = get_chunks_for_request([1, 1])
+
+    assert cursor.execute.call_count == 1
+    assert [c["id"] for c in result] == [1, 1]
