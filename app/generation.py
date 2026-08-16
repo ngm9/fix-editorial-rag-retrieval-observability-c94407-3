@@ -42,9 +42,9 @@ def extract_citations(chunks: list[dict]) -> list[str]:
     return citations
 
 
-def generate_answer(question: str, chunks: list[dict]) -> tuple[str, list[str]]:
+def generate_answer(question: str, chunks: list[dict]) -> tuple[str, list[str], int | None]:
     if not chunks:
-        return FALLBACK_ANSWER, []
+        return FALLBACK_ANSWER, [], None
 
     prompt = build_prompt(question, chunks)
     citations = extract_citations(chunks)
@@ -52,7 +52,7 @@ def generate_answer(question: str, chunks: list[dict]) -> tuple[str, list[str]]:
     api_key = os.environ.get("OPENAI_API_KEY", "")
     if not api_key:
         logger.warning("OPENAI_API_KEY not set; returning stub answer.")
-        return "[LLM unavailable — no API key configured]", citations
+        return "[LLM unavailable — no API key configured]", citations, None
 
     client = OpenAI(api_key=api_key)
     response = client.chat.completions.create(
@@ -65,4 +65,5 @@ def generate_answer(question: str, chunks: list[dict]) -> tuple[str, list[str]]:
     )
 
     answer = response.choices[0].message.content or FALLBACK_ANSWER
-    return answer, citations
+    prompt_tokens = response.usage.prompt_tokens if response.usage else None
+    return answer, citations, prompt_tokens
