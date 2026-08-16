@@ -11,9 +11,10 @@ os.environ.setdefault("OPENAI_API_KEY", "test-key")
 def test_generate_answer_returns_fallback_when_no_chunks():
     from app.generation import generate_answer, FALLBACK_ANSWER
 
-    answer, citations = generate_answer("What is the streaming revenue?", [])
+    answer, citations, prompt_tokens = generate_answer("What is the streaming revenue?", [])
     assert answer == FALLBACK_ANSWER
     assert citations == []
+    assert prompt_tokens is None
 
 
 def test_extract_citations_deduplicates_sources():
@@ -165,6 +166,95 @@ def test_get_chunks_for_request_handles_duplicate_ids():
     rows = [(1, "a.md", "text a", {})]
     cursor = _fake_db_cursor(rows)
     conn = _fake_db_conn(cursor)
+
+
+def test_answer_endpoint_emits_structured_observability_log(monkeypatch, caplog):
+    from fastapi.testclient import TestClient
+    import app.main as main_module
+
+    fake_chunks = [
+        {"id": 1, "source": "sample_doc_1.md", "chunk_text": "text a", "similarity": 0.91},
+        {"id": 2, "source": "sample_doc_2.md", "chunk_text": "text b", "similarity": 0.88},
+    ]
+    monkeypatch.setattr(main_module, "retrieve_chunks", lambda q, top_k=5: fake_chunks)
+    monkeypatch.setattr(
+        main_module, "generate_answer",
+        lambda q, chunks: ("Streaming revenue was $X.", ["sample_doc_1.md"], 123),
+    )
+
+    client = TestClient(main_module.app)
+    with caplog.at_level("INFO", logger="editorial_rag"):
+        response = client.post("/api/research/answer", json={"question": "What is streaming revenue?"})
+
+    assert response.status_code == 200
+    request_id = response.json()["request_id"]
+
+    records = [json.loads(r.message) for r in caplog.records if r.message.startswith("{")]
+    matching = [r for r in records if r.get("request_id") == request_id]
+    assert len(matching) == 1
+    entry = matching[0]
+
+    for field in (
+        "request_id", "retrieval_ms", "generation_ms", "prompt_tokens",
+        "chunk_ids", "retrieved_count", "retrieval_status", "generation_status",
+    ):
+        assert field in entry
+
+    assert entry["retrieval_status"] == "ok"
+    assert entry["generation_status"] == "ok"
+    assert entry["chunk_ids"] == [1, 2]
+    assert entry["retrieved_count"] == 2
+    assert entry["prompt_tokens"] == 123
+    assert isinstance(entry["retrieval_ms"], (int, float))
+    assert isinstance(entry["generation_ms"], (int, float))
+    assert "chunk_text" not in json.dumps(entry)  # no raw article content logged
+
+
+def test_answer_endpoint_logs_and_reraises_on_retrieval_failure(monkeypatch, caplog):
+    from fastapi.testclient import TestClient
+    import app.main as main_module
+
+    def boom(q, top_k=5):
+        raise RuntimeError("db unavailable")
+
+    monkeypatch.setattr(main_module, "retrieve_chunks", boom)
+    client = TestClient(main_module.app, raise_server_exceptions=False)
+
+    with caplog.at_level("INFO", logger="editorial_rag"):
+        response = client.post("/api/research/answer", json={"question": "Any question?"})
+
+    assert response.status_code == 500
+    records = [json.loads(r.message) for r in caplog.records if r.message.startswith("{")]
+    assert any(
+        r.get("retrieval_status") == "error" and r.get("retrieval_error") == "RuntimeError"
+        for r in records
+    )
+
+
+def test_answer_endpoint_logs_and_reraises_on_generation_failure(monkeypatch, caplog):
+    from fastapi.testclient import TestClient
+    import app.main as main_module
+
+    monkeypatch.setattr(main_module, "retrieve_chunks", lambda q, top_k=5: [
+        {"id": 7, "source": "sample_doc_1.md", "chunk_text": "text", "similarity": 0.7}
+    ])
+
+    def boom(q, chunks):
+        raise ValueError("llm call failed")
+
+    monkeypatch.setattr(main_module, "generate_answer", boom)
+    client = TestClient(main_module.app, raise_server_exceptions=False)
+
+    with caplog.at_level("INFO", logger="editorial_rag"):
+        response = client.post("/api/research/answer", json={"question": "Any question?"})
+
+    assert response.status_code == 500
+    records = [json.loads(r.message) for r in caplog.records if r.message.startswith("{")]
+    matching = [r for r in records if r.get("generation_status") == "error"]
+    assert len(matching) == 1
+    assert matching[0]["generation_error"] == "ValueError"
+    assert matching[0]["retrieval_status"] == "ok"  # retrieval succeeded before generation failed
+    assert matching[0]["chunk_ids"] == [7]
 
     with patch("app.retrieval.psycopg.connect", return_value=conn):
         result = get_chunks_for_request([1, 1])
