@@ -9,8 +9,7 @@ from app.embeddings import embed_texts
 load_dotenv()
 logger = logging.getLogger("editorial_rag.retrieval")
 
-SIMILARITY_THRESHOLD = 0.60
-
+SIMILARITY_THRESHOLD = float(os.environ.get("SIMILARITY_THRESHOLD", "0.60"))
 
 def retrieve_chunks(
     query: str,
@@ -63,6 +62,20 @@ def retrieve_chunks(
 
     return results
 
+
+def filter_relevant_chunks(
+    chunks: list[dict],
+    threshold: float = SIMILARITY_THRESHOLD,
+) -> list[dict]:
+    """Keep only retrieved chunks whose similarity score meets the
+    configured relevance threshold, so low-confidence matches are not
+    treated as valid context for generation. Chunks without a similarity
+    score are excluded, since relevance can't be verified. Order of the
+    surviving chunks is preserved."""
+    return [
+        chunk for chunk in chunks
+        if chunk.get("similarity") is not None and chunk["similarity"] >= threshold
+    ]
 
 
 def get_chunks_for_request(chunk_ids: list[int]) -> list[dict]:
