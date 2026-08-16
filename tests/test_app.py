@@ -261,3 +261,153 @@ def test_answer_endpoint_logs_and_reraises_on_generation_failure(monkeypatch, ca
 
     assert cursor.execute.call_count == 1
     assert [c["id"] for c in result] == [1, 1]
+
+
+
+# --- Retrieval safety: similarity threshold filtering ---
+
+
+def test_filter_relevant_chunks_keeps_high_similarity():
+    from app.retrieval import filter_relevant_chunks
+
+    chunks = [{"id": 1, "similarity": 0.9}, {"id": 2, "similarity": 0.75}]
+    result = filter_relevant_chunks(chunks, threshold=0.6)
+    assert result == chunks
+
+
+def test_filter_relevant_chunks_drops_low_similarity():
+    from app.retrieval import filter_relevant_chunks
+
+    chunks = [{"id": 1, "similarity": 0.3}, {"id": 2, "similarity": 0.1}]
+    assert filter_relevant_chunks(chunks, threshold=0.6) == []
+
+
+def test_filter_relevant_chunks_mixed_results_preserves_order():
+    from app.retrieval import filter_relevant_chunks
+
+    chunks = [
+        {"id": 1, "similarity": 0.9},
+        {"id": 2, "similarity": 0.2},
+        {"id": 3, "similarity": 0.7},
+    ]
+    result = filter_relevant_chunks(chunks, threshold=0.6)
+    assert [c["id"] for c in result] == [1, 3]
+
+
+def test_filter_relevant_chunks_empty_input():
+    from app.retrieval import filter_relevant_chunks
+
+    assert filter_relevant_chunks([], threshold=0.6) == []
+
+
+def test_filter_relevant_chunks_missing_similarity_excluded():
+    from app.retrieval import filter_relevant_chunks
+
+    chunks = [{"id": 1}, {"id": 2, "similarity": 0.9}]
+    result = filter_relevant_chunks(chunks, threshold=0.6)
+    assert [c["id"] for c in result] == [2]
+
+
+def test_answer_endpoint_high_similarity_uses_normal_generation(monkeypatch):
+    from fastapi.testclient import TestClient
+    import app.main as main_module
+    import app.generation as generation_module
+
+    fake_chunks = [
+        {"id": 1, "source": "sample_doc_1.md", "chunk_text": "relevant text", "similarity": 0.85},
+    ]
+    monkeypatch.setattr(main_module, "retrieve_chunks", lambda q, top_k=5: fake_chunks)
+
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.choices = [MagicMock(message=MagicMock(content="Real answer [1]."))]
+    mock_response.usage = MagicMock(prompt_tokens=42)
+    mock_client.chat.completions.create.return_value = mock_response
+    monkeypatch.setattr(generation_module, "OpenAI", lambda api_key: mock_client)
+
+    client = TestClient(main_module.app)
+    response = client.post("/api/research/answer", json={"question": "Relevant question?"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["answer"] == "Real answer [1]."
+    assert body["citations"] == ["sample_doc_1.md"]
+    mock_client.chat.completions.create.assert_called_once()
+
+
+def test_answer_endpoint_low_similarity_returns_fallback_without_llm_call(monkeypatch):
+    from fastapi.testclient import TestClient
+    import app.main as main_module
+    import app.generation as generation_module
+    from app.generation import FALLBACK_ANSWER
+
+    low_conf_chunks = [
+        {"id": 1, "source": "sample_doc_1.md", "chunk_text": "irrelevant text", "similarity": 0.20},
+    ]
+    monkeypatch.setattr(main_module, "retrieve_chunks", lambda q, top_k=5: low_conf_chunks)
+
+    mock_client = MagicMock()
+    monkeypatch.setattr(generation_module, "OpenAI", lambda api_key: mock_client)
+
+    client = TestClient(main_module.app)
+    response = client.post("/api/research/answer", json={"question": "Off-topic question?"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["answer"] == FALLBACK_ANSWER
+    assert body["citations"] == []
+    mock_client.chat.completions.create.assert_not_called()
+
+
+def test_answer_endpoint_no_results_returns_fallback_without_llm_call(monkeypatch):
+    from fastapi.testclient import TestClient
+    import app.main as main_module
+    import app.generation as generation_module
+    from app.generation import FALLBACK_ANSWER
+
+    monkeypatch.setattr(main_module, "retrieve_chunks", lambda q, top_k=5: [])
+
+    mock_client = MagicMock()
+    monkeypatch.setattr(generation_module, "OpenAI", lambda api_key: mock_client)
+
+    client = TestClient(main_module.app)
+    response = client.post("/api/research/answer", json={"question": "Nothing covers this topic."})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["answer"] == FALLBACK_ANSWER
+    assert body["citations"] == []
+    mock_client.chat.completions.create.assert_not_called()
+
+
+def test_answer_endpoint_mixed_results_uses_only_relevant_chunks(monkeypatch):
+    from fastapi.testclient import TestClient
+    import app.main as main_module
+    import app.generation as generation_module
+
+    mixed_chunks = [
+        {"id": 1, "source": "sample_doc_1.md", "chunk_text": "relevant", "similarity": 0.85},
+        {"id": 2, "source": "sample_doc_2.md", "chunk_text": "irrelevant", "similarity": 0.10},
+    ]
+    monkeypatch.setattr(main_module, "retrieve_chunks", lambda q, top_k=5: mixed_chunks)
+
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.choices = [MagicMock(message=MagicMock(content="Answer [1]."))]
+    mock_response.usage = MagicMock(prompt_tokens=10)
+    mock_client.chat.completions.create.return_value = mock_response
+    monkeypatch.setattr(generation_module, "OpenAI", lambda api_key: mock_client)
+
+    client = TestClient(main_module.app)
+    response = client.post("/api/research/answer", json={"question": "Mixed relevance question?"})
+
+    assert response.status_code == 200
+    body = response.json()
+    # only the relevant source's chunk contributes a citation
+    assert body["citations"] == ["sample_doc_1.md"]
+
+    # confirm the low-similarity chunk's text never reached the prompt sent to the LLM
+    call_kwargs = mock_client.chat.completions.create.call_args.kwargs
+    prompt_sent = call_kwargs["messages"][1]["content"]
+    assert "relevant" in prompt_sent
+    assert "irrelevant" not in prompt_sent
