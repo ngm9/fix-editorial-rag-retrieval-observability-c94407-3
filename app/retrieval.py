@@ -64,24 +64,28 @@ def retrieve_chunks(
     return results
 
 
+
 def get_chunks_for_request(chunk_ids: list[int]) -> list[dict]:
     if not chunk_ids:
         return []
     database_url = os.environ["DATABASE_URL"]
-    results = []
     with psycopg.connect(database_url) as conn:
-        for chunk_id in chunk_ids:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT id, source, chunk_text, metadata FROM article_chunks WHERE id = %s",
-                    (chunk_id,),
-                )
-                row = cur.fetchone()
-                if row:
-                    results.append({
-                        "id": row[0],
-                        "source": row[1],
-                        "chunk_text": row[2],
-                        "metadata": row[3],
-                    })
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, source, chunk_text, metadata FROM article_chunks WHERE id = ANY(%s)",
+                (chunk_ids,),
+            )
+            rows = cur.fetchall()
+
+    rows_by_id = {row[0]: row for row in rows}
+    results = []
+    for chunk_id in chunk_ids:
+        row = rows_by_id.get(chunk_id)
+        if row:
+            results.append({
+                "id": row[0],
+                "source": row[1],
+                "chunk_text": row[2],
+                "metadata": row[3],
+            })
     return results
