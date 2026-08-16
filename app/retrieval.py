@@ -9,8 +9,7 @@ from app.embeddings import embed_texts
 load_dotenv()
 logger = logging.getLogger("editorial_rag.retrieval")
 
-SIMILARITY_THRESHOLD = 0.60
-
+SIMILARITY_THRESHOLD = float(os.environ.get("SIMILARITY_THRESHOLD", "0.60"))
 
 def retrieve_chunks(
     query: str,
@@ -64,24 +63,42 @@ def retrieve_chunks(
     return results
 
 
+def filter_relevant_chunks(
+    chunks: list[dict],
+    threshold: float = SIMILARITY_THRESHOLD,
+) -> list[dict]:
+    """Keep only retrieved chunks whose similarity score meets the
+    configured relevance threshold, so low-confidence matches are not
+    treated as valid context for generation. Chunks without a similarity
+    score are excluded, since relevance can't be verified. Order of the
+    surviving chunks is preserved."""
+    return [
+        chunk for chunk in chunks
+        if chunk.get("similarity") is not None and chunk["similarity"] >= threshold
+    ]
+
+
 def get_chunks_for_request(chunk_ids: list[int]) -> list[dict]:
     if not chunk_ids:
         return []
     database_url = os.environ["DATABASE_URL"]
-    results = []
     with psycopg.connect(database_url) as conn:
-        for chunk_id in chunk_ids:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT id, source, chunk_text, metadata FROM article_chunks WHERE id = %s",
-                    (chunk_id,),
-                )
-                row = cur.fetchone()
-                if row:
-                    results.append({
-                        "id": row[0],
-                        "source": row[1],
-                        "chunk_text": row[2],
-                        "metadata": row[3],
-                    })
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, source, chunk_text, metadata FROM article_chunks WHERE id = ANY(%s)",
+                (chunk_ids,),
+            )
+            rows = cur.fetchall()
+
+    rows_by_id = {row[0]: row for row in rows}
+    results = []
+    for chunk_id in chunk_ids:
+        row = rows_by_id.get(chunk_id)
+        if row:
+            results.append({
+                "id": row[0],
+                "source": row[1],
+                "chunk_text": row[2],
+                "metadata": row[3],
+            })
     return results

@@ -1,14 +1,15 @@
 import logging
 import os
 import uuid
-from datetime import datetime
-
+from datetime import datetime,timezone
+import json
+import time 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel
 
 from app.generation import generate_answer
-from app.retrieval import retrieve_chunks, get_chunks_for_request
+from app.retrieval import retrieve_chunks, get_chunks_for_request, filter_relevant_chunks
 
 load_dotenv()
 
@@ -17,7 +18,6 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s %(message)s",
 )
 logger = logging.getLogger("editorial_rag")
-
 app = FastAPI(title="Editorial Research Assistant")
 
 
@@ -56,10 +56,51 @@ def answer_research_question(body: ResearchRequest):
         raise HTTPException(status_code=400, detail="Question must not be empty.")
 
     request_id = str(uuid.uuid4())
+    record: dict = {
+        "event": "research_answer_request",
+        "request_id": request_id,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "retrieval_ms": None,
+        "generation_ms": None,
+        "prompt_tokens": None,
+        "chunk_ids": [],
+        "retrieved_count": 0,
+        "retrieval_status": "not_started",
+        "generation_status": "not_started",
+    }
 
-    chunks = retrieve_chunks(body.question, top_k=body.top_k)
+    chunks: list[dict] = []
+    retrieval_start = time.perf_counter()
+    try:
+        chunks = retrieve_chunks(body.question, top_k=body.top_k)
+        record["retrieval_status"] = "ok"
+    except Exception as exc:
+        record["retrieval_status"] = "error"
+        record["retrieval_error"] = type(exc).__name__
+        record["retrieval_ms"] = round((time.perf_counter() - retrieval_start) * 1000, 2)
+        logger.info(json.dumps(record))
+        raise
+    record["retrieval_ms"] = round((time.perf_counter() - retrieval_start) * 1000, 2)
+    raw_retrieved_count = len(chunks)
+    chunks = filter_relevant_chunks(chunks)
+    record["chunk_ids"] = [c.get("id") for c in chunks]
+    record["retrieved_count"] = len(chunks)
+    record["raw_retrieved_count"] = raw_retrieved_count
 
-    answer, citations = generate_answer(body.question, chunks)
+    generation_start = time.perf_counter()
+    try:
+        answer, citations, prompt_tokens = generate_answer(body.question, chunks)
+        record["generation_status"] = "ok"
+        record["prompt_tokens"] = prompt_tokens
+    except Exception as exc:
+        record["generation_status"] = "error"
+        record["generation_error"] = type(exc).__name__
+        record["generation_ms"] = round((time.perf_counter() - generation_start) * 1000, 2)
+        logger.info(json.dumps(record))
+        raise
+    record["generation_ms"] = round((time.perf_counter() - generation_start) * 1000, 2)
+
+    logger.info(json.dumps(record))
 
     _request_store[request_id] = chunks
 
