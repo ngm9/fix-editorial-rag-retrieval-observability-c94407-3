@@ -9,7 +9,7 @@ from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel
 
 from app.generation import generate_answer
-from app.retrieval import retrieve_chunks, get_chunks_for_request
+from app.retrieval import retrieve_chunks, get_chunks_for_request, filter_relevant_chunks
 
 load_dotenv()
 
@@ -81,8 +81,11 @@ def answer_research_question(body: ResearchRequest):
         logger.info(json.dumps(record))
         raise
     record["retrieval_ms"] = round((time.perf_counter() - retrieval_start) * 1000, 2)
+    raw_retrieved_count = len(chunks)
+    chunks = filter_relevant_chunks(chunks)
     record["chunk_ids"] = [c.get("id") for c in chunks]
     record["retrieved_count"] = len(chunks)
+    record["raw_retrieved_count"] = raw_retrieved_count
 
     generation_start = time.perf_counter()
     try:
